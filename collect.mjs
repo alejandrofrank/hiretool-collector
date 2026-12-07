@@ -54,9 +54,10 @@ function visible(text) {
   return typeof text === "string" && text.trim() && !/^\s*<(?:local-command\b|command-name\b|system-reminder\b|user-prompt-submit-hook\b|environment_context\b)/i.test(text);
 }
 
-async function records(file) {
+async function readInput(file) {
+  if (path.relative(file, await realpath(file))) throw new Skipped("Linked input files are not supported");
   const fileStat = await lstat(file);
-  if (!fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.nlink !== 1 || fileStat.size > fileLimit) throw new Skipped("Not a regular JSONL file within the size limit");
+  if (!fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.nlink !== 1 || fileStat.size > fileLimit) throw new Skipped("Not a regular file within the size limit");
   const handle = await open(file, "r");
   try {
     const original = await handle.stat();
@@ -65,10 +66,7 @@ async function records(file) {
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
     const last = await handle.stat();
     if (bytesRead !== original.size || last.size !== original.size || last.mtimeMs !== original.mtimeMs) throw new Skipped("File changed during reading; close the chat and retry");
-    return { entries: bytes.toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line)), bytesRead };
-  } catch (error) {
-    if (error instanceof SyntaxError) throw new Skipped("Invalid JSONL");
-    throw error;
+    return { input: bytes.toString("utf8").replace(/^\uFEFF/, ""), bytesRead };
   } finally { await handle.close(); }
 }
 
@@ -116,7 +114,43 @@ function codex(entries) {
   };
 }
 
-export async function collect(input, { files = [], folder, since } = {}) {
+function grok(entries, summary) {
+  const key = id(summary?.info?.id);
+  if (!key || !summary.info.cwd || summary.previous_cwd ||
+      (summary.cwd_generation != null && summary.cwd_generation !== 0) || summary.parent_session_id)
+    throw new Skipped("Grok Build session metadata is missing, relocated, or forked");
+  const turns = [];
+  for (const row of entries) {
+    if (row?.method !== "session/update") continue;
+    if (row.params?.sessionId !== key) throw new Skipped("Grok Build session ID does not match the summary");
+    const update = row.params.update;
+    const role = update?.sessionUpdate === "user_message_chunk" ? "user"
+      : update?.sessionUpdate === "agent_message_chunk" ? "assistant" : "";
+    const value = update?.content;
+    if (!role || value?.type !== "text" || typeof value.text !== "string") continue;
+    const at = Number.isSafeInteger(row.timestamp) && row.timestamp > 0 && row.timestamp < 8640000000000
+      ? new Date(row.timestamp * 1000).toISOString() : "";
+    const previous = turns.at(-1);
+    if (previous?.role === role) previous.text += value.text;
+    else turns.push({ role, text: value.text, at });
+  }
+  return { tool: "Grok Build", key, directories: [summary.info.cwd], turns: turns.filter(turn => visible(turn.text)), delegations: [] };
+}
+
+const excerptTools = new Map([["t3-code", "T3 Code"], ["antigravity", "Antigravity"], ["grok-build", "Grok Build"]]);
+function excerpt(tool, file, payload) {
+  if (!excerptTools.has(tool) || payload?.format !== "hiretool-selected-excerpt-v1" ||
+      !Array.isArray(payload.turns) || !payload.turns.length ||
+      payload.turns.some(turn => !["user", "assistant"].includes(turn?.role) || typeof turn?.text !== "string"))
+    throw new Skipped("Use the collector’s selected-excerpt JSON format");
+  return {
+    tool: excerptTools.get(tool), key: file, scope: "candidate-selected",
+    turns: payload.turns.filter(turn => visible(turn.text)).map(turn => ({ role: turn.role, text: turn.text, at: timestamp(turn.at) })),
+    delegations: [],
+  };
+}
+
+export async function collect(input, { files = [], excerpts = [], folder, since } = {}) {
   const root = await projectRoot(input);
   if (folder) {
     const requested = path.resolve(folder);
@@ -126,20 +160,34 @@ export async function collect(input, { files = [], folder, since } = {}) {
     files = [...files, ...entries.filter(entry => entry.isFile() && /\.jsonl$/i.test(entry.name)).map(entry => path.join(dir, entry.name))];
   }
   files = [...new Set(files.map(file => path.resolve(file)))].sort();
-  if (!files.length || files.length > fileCount) throw new Error("Choose 1 to 40 JSONL transcripts. No files are discovered automatically.");
+  if (files.length + excerpts.length < 1 || files.length + excerpts.length > fileCount)
+    throw new Error("Choose 1 to 40 transcript or excerpt files.");
   const cutoff = since === undefined ? null : timestamp(since);
   if (since !== undefined && !cutoff) throw new Error("Use an ISO date or timestamp for --since.");
   const rejected = [];
   const selected = new Map();
   let total = 0;
-  for (const file of files) {
+  for (const {file, tool} of [...files.map(file => ({file})), ...excerpts.map(e => ({file:path.resolve(e.file), tool:e.tool}))]) {
     try {
-      if (!/\.jsonl$/i.test(file) || path.relative(file, await realpath(file))) throw new Skipped("Expected an unlinked JSONL transcript");
-      const { entries, bytesRead } = await records(file);
-      total += bytesRead;
-      if (total > 64 * 1024 * 1024) throw new Error("Too much input. Select a smaller set.");
-      const session = entries.some(row => row?.type === "session_meta") ? codex(entries) : claude(entries);
-      await scope(root, session.directories);
+      if (!(tool ? /\.json$/i : /\.jsonl$/i).test(file)) throw new Skipped("Unexpected transcript file extension");
+      const read = async file => {
+        const {input, bytesRead} = await readInput(file);
+        total += bytesRead;
+        if (total > 64 * 1024 * 1024) throw new Error("Too much input. Select a smaller set.");
+        return input;
+      };
+      let session;
+      if (tool) session = excerpt(tool, file, JSON.parse(await read(file)));
+      else if (path.basename(file) === "updates.jsonl") {
+        const summary = JSON.parse(await read(path.join(path.dirname(file), "summary.json")));
+        await scope(root, [summary?.info?.cwd]);
+        const entries = (await read(file)).split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line));
+        session = grok(entries, summary);
+      } else {
+        const entries = (await read(file)).split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line));
+        session = entries.some(row => row?.type === "session_meta") ? codex(entries) : claude(entries);
+      }
+      if (!session.scope) await scope(root, session.directories);
       if (!session.turns.length) throw new Skipped("No supported visible conversation turns");
       const first = session.turns[0].at;
       if (cutoff && (!first || first < cutoff)) throw new Skipped("This conversation started before the selected date, or has no timestamp");
@@ -148,7 +196,7 @@ export async function collect(input, { files = [], folder, since } = {}) {
       selected.set(key, session);
     } catch (error) {
       if (error.message === "Too much input. Select a smaller set.") throw error;
-      rejected.push({ file: path.basename(file), reason: error instanceof Skipped ? error.message : "Could not safely read the transcript" });
+      rejected.push({ file: path.basename(file), reason: error instanceof Skipped ? error.message : error instanceof SyntaxError ? "Invalid JSON" : "Could not safely read the transcript" });
     }
   }
   const numbers = new Map([...selected.keys()].map((key, index) => [key, "session-" + (index + 1)]));
@@ -156,6 +204,7 @@ export async function collect(input, { files = [], folder, since } = {}) {
   const clean = value => redact(value, count);
   const sessions = [...selected].map(([key, session]) => ({
     id: numbers.get(key), tool: session.tool,
+    ...(session.scope ? { scope: session.scope } : {}),
     ...(session.role ? { role: clean(session.role) } : {}),
     ...(session.parent ? { parent: numbers.get(session.tool + "/" + session.parent) ?? null } : {}),
     turns: session.turns.map(turn => ({ role: turn.role, text: clean(turn.text), ...(turn.at ? { at: turn.at } : {}) })),

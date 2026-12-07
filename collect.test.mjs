@@ -88,3 +88,43 @@ test("does not follow a linked project directory or linked JSONL file", async t 
   assert.equal(result.rejected.length,1);
   await assert.rejects(collect(project,{folder:link}),/linked folders/);
 });
+
+test("imports a matching Grok Build session and refuses mixed IDs and relocated or external sessions", async t => {
+  const { temp, project, other, log } = await setup(t);
+  const row = (sessionId, sessionUpdate, text) => ({
+    timestamp: 1767441600, method: "session/update",
+    params: { sessionId, update: { sessionUpdate, content: { type: "text", text } } },
+  });
+  const summary = join(temp, "summary.json");
+  const data = { info: { id: "grok-test", cwd: project } };
+  await writeFile(summary, JSON.stringify(data));
+  const valid = [row("grok-test", "user_message_chunk", "Show the "), row("grok-test", "user_message_chunk", "test."),
+    row("grok-test", "agent_thought_chunk", "not visible"), row("grok-test", "agent_message_chunk", "Passed.")];
+  const updates = await log("updates", valid);
+  const result = await collect(project, { files: [updates] });
+  assert.equal(result.bundle.sessions[0].tool, "Grok Build");
+  assert.deepEqual(result.bundle.sessions[0].turns.map(turn => turn.text), ["Show the test.", "Passed."]);
+  assert.doesNotMatch(result.json, /not visible|grok-test/);
+  await log("updates", [...valid, row("other-id", "user_message_chunk", "Private")]);
+  assert.equal((await collect(project, { files: [updates] })).bundle.sessions.length, 0);
+  await log("updates", valid);
+  for (const bad of [{ ...data, cwd_generation: 1 }, { ...data, parent_session_id: "parent" }, { info: { ...data.info, cwd: other } }]) {
+    await writeFile(summary, JSON.stringify(bad));
+    assert.equal((await collect(project, { files: [updates] })).bundle.sessions.length, 0);
+  }
+});
+
+test("labels T3 Code and Antigravity excerpts as candidate-selected and discards unapproved fields", async t => {
+  const { temp, project } = await setup(t);
+  const file = join(temp, "excerpt.json");
+  const first = { role:"user", text:"Exercise prompt" };
+  await writeFile(file, JSON.stringify({ format:"hiretool-selected-excerpt-v1", turns:[first], system:"not shared" }));
+  const result = await collect(project, { excerpts:["t3-code", "antigravity"].map(tool => ({ tool, file })) });
+  assert.deepEqual(result.bundle.sessions.map(({tool,scope}) => [tool,scope]), [
+    ["T3 Code","candidate-selected"], ["Antigravity","candidate-selected"],
+  ]);
+  assert.doesNotMatch(result.json, /not shared|excerpt\.json/);
+  const printed = execFileSync(process.execPath, [new URL("collector.mjs", import.meta.url).pathname.replace(/^\/(?=[A-Za-z]:)/,""),
+    "--project", project, "--excerpt", "antigravity", file], { encoding:"utf8" });
+  assert.equal(JSON.parse(printed).sessions[0].turns[0].text, first.text);
+});

@@ -6,13 +6,20 @@ import { collect, projectRoot, saveExport } from "./collect.mjs";
 
 const usage = [
   "Usage: node collector.mjs --project <directory> [--claude-project | --folder <transcript-directory> | --file <transcript.jsonl> ...]",
+  "For a manually selected chat: --excerpt <t3-code|antigravity|grok-build> <reviewed-excerpt.json>",
   "Optional: --since <ISO date> --out <new JSON file outside the project>",
   "Without --out the command only previews. It never uploads.",
 ].join("\n");
 function options(args) {
-  const values = { files: [] };
+  const values = { files: [], excerpts: [] };
   while (args.length) {
     const flag = args.shift();
+    if (flag === "--excerpt") {
+      const tool = args.shift(), file = args.shift();
+      if (!["t3-code", "antigravity", "grok-build"].includes(tool) || !file || file.startsWith("--")) throw new Error(usage);
+      values.excerpts.push({ tool, file });
+      continue;
+    }
     if (flag === "--claude-project") {
       if (values.claude) throw new Error("Specify --claude-project once.");
       values.claude = true;
